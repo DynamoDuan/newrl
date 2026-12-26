@@ -15,6 +15,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any, override
 
+import numpy as np
 import torch
 from tensordict import TensorDict
 
@@ -34,7 +35,7 @@ from newrl.utils.math import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_CONTROLLER = REPO_ROOT / "checkpoint_002000.pt"
+DEFAULT_CONTROLLER = REPO_ROOT / "checkpoint_005000.pt"
 
 BlockLayout = tuple[tuple[str, int, int], ...]
 
@@ -183,7 +184,7 @@ class TaskSpec:
     touch_sensor: str = "object_touch"
     goal: GoalSpec = GoalSpec()
     controller: Path = DEFAULT_CONTROLLER
-    env_history: int = 4
+    env_history: int = 1
     base_body: str = "base_link"
     wrist_body: str = "arm_link_wr1"
     finger_body: str = "arm_link_fngr"
@@ -290,29 +291,32 @@ def _chair_cloud_cpu() -> torch.Tensor:
 
 @cache
 def _tire_cloud_cpu() -> torch.Tensor:
-    # Ring of boxes approximating TireConfig; points on the outer, inner and side surfaces.
-    from newrl.assets.objects import TireConfig
+    """Deterministic surface samples of the exported SUMO tire collision mesh."""
+    from newrl.assets.objects.props import TIRE_ASSET
 
-    tire = TireConfig()
-    points = []
+    with np.load(TIRE_ASSET) as data:
+        vertices, faces = data["vertices"], data["faces"]
+        vertex_offsets, face_offsets = data["vertex_offsets"], data["face_offsets"]
+    triangles = []
+    for index in range(len(vertex_offsets) - 1):
+        piece = torch.from_numpy(
+            vertices[vertex_offsets[index]:vertex_offsets[index + 1]].astype(np.float32)
+        )
+        indices = torch.from_numpy(
+            faces[face_offsets[index]:face_offsets[index + 1]].astype(np.int64)
+        )
+        triangles.append(piece[indices])
+    triangles = torch.cat(triangles, 0)
+    areas = 0.5 * torch.cross(
+        triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0], dim=-1,
+    ).norm(dim=-1)
+    count = 160
     generator = torch.Generator().manual_seed(1)
-    segments = tire.segments
-    per_segment = 10
-    for index in range(segments):
-        angle = 2.0 * math.pi * index / segments
-        radial = (tire.outer_radius + tire.inner_radius) / 2
-        half_r = (tire.outer_radius - tire.inner_radius) / 2
-        tangent = radial * math.tan(math.pi / segments)
-        local = torch.empty((per_segment, 3))
-        # Sample the rounded ring: radial, width and tangential coordinates.
-        local[:, 0] = (torch.rand(per_segment, generator=generator) * 2 - 1) * half_r + radial
-        local[:, 1] = (torch.rand(per_segment, generator=generator) * 2 - 1) * tire.half_width
-        local[:, 2] = (torch.rand(per_segment, generator=generator) * 2 - 1) * tangent
-        ca, sa = math.cos(angle), math.sin(angle)
-        x = local[:, 0] * ca - local[:, 2] * sa
-        z = local[:, 0] * sa + local[:, 2] * ca
-        points.append(torch.stack((x, local[:, 1], z), -1))
-    return torch.cat(points, 0)
+    chosen = torch.multinomial(areas, count, replacement=True, generator=generator)
+    u = torch.rand((count, 2), generator=generator)
+    root = u[:, 0].sqrt()
+    weights = torch.stack((1.0 - root, root * (1.0 - u[:, 1]), root * u[:, 1]), -1)
+    return (weights[:, :, None] * triangles[chosen]).sum(dim=1)
 
 
 def _cone_cloud_cpu() -> torch.Tensor:
@@ -344,7 +348,7 @@ class SpotDragChair(TaskSpec):
     touch_sensor: str = "chair_touch"
     goal: GoalSpec = GoalSpec(axis=(0.0, 0.0, 1.0), level=False, mask=(1.0, 1.0, 0.0))
     controller: Path = DEFAULT_CONTROLLER
-    env_history: int = 4
+    env_history: int = 1
     tolerance: float = 0.25
     max_tilt: float = math.radians(30.0)
 
@@ -432,7 +436,7 @@ class SpotUprightTire(TaskSpec):
     touch_sensor: str = "arm_touch"
     goal: GoalSpec = GoalSpec(axis=(0.0, 1.0, 0.0), level=True, mask=(0.0, 0.0, 1.0))
     controller: Path = DEFAULT_CONTROLLER
-    env_history: int = 4
+    env_history: int = 1
     tolerance: float = 0.1
 
     @override
@@ -502,7 +506,7 @@ class SpotUprightCone(TaskSpec):
     touch_sensor: str = "arm_touch"
     goal: GoalSpec = GoalSpec(axis=(0.0, 0.0, 1.0), level=False, mask=(0.0, 0.0, 1.0))
     controller: Path = DEFAULT_CONTROLLER
-    env_history: int = 4
+    env_history: int = 1
     tolerance: float = 0.1
 
     @override

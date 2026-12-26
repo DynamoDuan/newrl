@@ -1,5 +1,7 @@
 """SUMO's upright tasks for Spot with arm, with the leg policy frozen."""
 
+from math import radians
+
 from newrl.assets.objects import TireConfig, TrafficConeConfig
 from newrl.assets.robots import assetx_spot_arm_collision
 from newrl.collision import MujocoCollisionConfig
@@ -46,6 +48,7 @@ def _upright_task(
     episode_steps: int,
     center: tuple[float, float],
     distance: tuple[float, float],
+    bearing: tuple[float, float],
     axis: tuple[float, float, float],
     upright: str,
     grip_point: tuple[float, float, float],
@@ -102,6 +105,7 @@ def _upright_task(
                 "illegal_contact": IllegalContact("illegal_ground"),
             },
             object_entity="object", object_center=center, object_distance=distance,
+            object_bearing=bearing,
             upright_axis=axis, upright=upright, tolerance=tolerance,
         ),
     )
@@ -124,16 +128,17 @@ def SpotArmConeUpright(
 ) -> EnvironmentConfig:
     """Stand a toppled traffic cone back up; SUMO's ``spot_cone_upright``.
 
-    The cone lies 0.2-0.5 m from a point 1.5 m ahead of the robot. Proximity
-    is measured to its center of mass, 0.24 m up its axis, as in SUMO. SUMO
-    spawns any attitude more than 0.1 from upright, but a cone spawned just
-    past that lands on its base and stands; this one spawns tilted at least
-    60 degrees so it settles on its side.
+    The cone lies 1-2 m from the robot within 35 degrees of its forward
+    heading. Proximity is measured to its center of mass, 0.24 m up its axis,
+    as in SUMO. SUMO spawns any attitude more than 0.1 from upright, but a
+    cone spawned just past that lands on its base and stands; this one spawns
+    tilted at least 60 degrees so it settles on its side.
     """
     return _upright_task(
         "SpotArmConeUpright", TrafficConeConfig(),
         history=history, episode_steps=episode_steps,
-        center=(1.5, 0.0), distance=(0.2, 0.5),
+        center=(0.0, 0.0), distance=(1.0, 2.0),
+        bearing=(-radians(35), radians(35)),
         axis=(0.0, 0.0, 1.0), upright="vertical", grip_point=(0.0, 0.0, 0.24),
         tolerance=0.5, cameras=cameras,
     )
@@ -144,11 +149,12 @@ def SpotArmTireUpright(
 ) -> EnvironmentConfig:
     """Stand a 15.3 kg tire on its tread; SUMO's ``spot_tire_upright``.
 
-    The tire lies 1-2 m from the robot in any direction. Upright means its
-    axle is level. SUMO rejects spawn attitudes within 0.1 of upright, but a
-    tire dropped at a moderate tilt rolls onto its wide tread and stands, so
-    most resets would start solved; this one spawns at least 45 degrees
-    from upright so the tire settles flat.
+    The tire lies 1-2 m from the robot within 35 degrees of its forward
+    heading, matching the cone. Upright means its axle is level. SUMO rejects
+    spawn attitudes within 0.1 of upright, but a tire dropped at a moderate
+    tilt rolls onto its wide tread and stands, so most resets would start
+    solved; this one spawns at least 45 degrees from upright so the tire
+    settles flat.
 
     Lifting a flat tire takes the gripper in its hole first. At SUMO's
     proximity weight, 0.005 per metre here, a planner that sees two seconds
@@ -158,6 +164,7 @@ def SpotArmTireUpright(
         "SpotArmTireUpright", TireConfig(),
         history=history, episode_steps=episode_steps,
         center=(0.0, 0.0), distance=(1.0, 2.0),
+        bearing=(-radians(35), radians(35)),
         axis=(0.0, 1.0, 0.0), upright="level", grip_point=(0.0, 0.0, 0.0),
         tolerance=0.7, proximity_weight=0.6, cameras=cameras,
     )

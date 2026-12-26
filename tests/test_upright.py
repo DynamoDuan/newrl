@@ -28,7 +28,7 @@ class UprightTests(unittest.TestCase):
                 builder = config.build()
                 self.assertAlmostEqual(builder.body_mass[0], mass, places=5)
         with self.assertRaises(ValueError):
-            TireConfig(inner_radius=0.4)
+            TireConfig(friction=-1.0)
 
     def test_presets_serialize(self):
         for factory in (SpotArmConeUpright, SpotArmTireUpright):

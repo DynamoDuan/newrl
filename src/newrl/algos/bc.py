@@ -22,14 +22,14 @@ from newrl.tasks.spot import BlockLayout, TaskSpec
 # Default input blocks. Each entry is (block name, number of decision frames);
 # the CLI --inputs string overrides this and is stored in the checkpoint.
 DEFAULT_INPUTS: tuple[tuple[str, int], ...] = (
-    ("state", 4),
-    ("prev_command", 4),
-    ("pose", 4),
-    ("twist", 4),
-    ("gripper", 4),
-    ("goal", 4),
-    ("nearest_points", 4),
-    ("touch", 4),
+    ("state", 1),
+    ("prev_command", 1),
+    ("pose", 1),
+    ("twist", 1),
+    ("gripper", 1),
+    ("goal", 1),
+    ("nearest_points", 1),
+    ("touch", 1),
 )
 
 
@@ -564,6 +564,202 @@ def build_inputs_from_history(
     return torch.cat(parts, -1)
 
 
+def _frame_all_worlds(viewer: Any, *, width: int = 960, height: int = 540) -> None:
+    """Point a fixed headless camera at every world in the viewport grid."""
+    import math
+
+    import numpy as np
+    import warp as wp
+
+    offsets = wp.to_torch(viewer.world_offsets).cpu().numpy()
+    low = offsets[:, :2].min(0) - 2.0
+    high = offsets[:, :2].max(0) + 2.0
+    center = np.array([(low[0] + high[0]) / 2, (low[1] + high[1]) / 2, 0.5])
+    yaw, pitch = 90.0, -20.0
+    yaw_r, pitch_r = math.radians(yaw), math.radians(pitch)
+    forward = np.array([
+        math.cos(yaw_r) * math.cos(pitch_r),
+        math.sin(yaw_r) * math.cos(pitch_r),
+        math.sin(pitch_r),
+    ])
+    right = np.cross(forward, [0.0, 0.0, 1.0])
+    right /= np.linalg.norm(right)
+    up = np.cross(right, forward)
+    tan_v = math.tan(math.radians(22.5))
+    tan_h = tan_v * width / height
+    distance = 0.0
+    for x in (low[0], high[0]):
+        for y in (low[1], high[1]):
+            for z in (0.0, 1.6):
+                corner = np.array([x, y, z]) - center
+                depth = float(corner @ forward)
+                distance = max(
+                    distance,
+                    abs(float(corner @ right)) / tan_h - depth,
+                    abs(float(corner @ up)) / tan_v - depth,
+                )
+    distance *= 0.96
+    position = center - forward * distance
+    viewer._follow = None
+    viewer.set_camera(wp.vec3(*position), pitch=pitch, yaw=yaw)
+    viewer.camera.look_at(wp.vec3(*center))
+
+
+def _replay_snapshot_worlds(
+    viewer: Any, env: Any, body_q: torch.Tensor, body_qd: torch.Tensor,
+    joint_q: torch.Tensor, joint_qd: torch.Tensor, done_steps: list[int],
+    worlds: list[int],
+) -> None:
+    """Render each world's recorded state sequence with its follow camera."""
+    import warp as wp
+    from tqdm import tqdm
+
+    robot = env.scene.entities["robot"]
+    (local_base,), _ = robot.find_bodies(env.mdp.root_body)
+    base_indices = [int(robot.body_indices[w, local_base]) for w in range(len(done_steps))]
+    out_body_q = wp.to_torch(env.state.body_q)
+    out_body_qd = wp.to_torch(env.state.body_qd)
+    out_joint_q = wp.to_torch(env.state.joint_q)
+    out_joint_qd = wp.to_torch(env.state.joint_qd)
+    offsets = wp.to_torch(viewer.world_offsets).cpu().numpy()
+    viewer._follow = None
+    dt = float(env.control_dt)
+    bar = tqdm(
+        total=sum(done_steps[w] + 1 for w in worlds),
+        desc=f"render {len(worlds)} worlds",
+        unit="frame",
+        dynamic_ncols=True,
+        leave=False,
+    )
+    try:
+        for world in worlds:
+            viewer.set_visible_worlds([world], reflow=False)
+            last = min(done_steps[world], len(body_q) - 1)
+            for t in range(last + 1):
+                out_body_q.copy_(body_q[t].to(out_body_q.device))
+                out_body_qd.copy_(body_qd[t].to(out_body_qd.device))
+                out_joint_q.copy_(joint_q[t].to(out_joint_q.device))
+                out_joint_qd.copy_(joint_qd[t].to(out_joint_qd.device))
+                viewer.begin_frame(t * dt)
+                viewer.log_state(env.state)
+                base = out_body_q[base_indices[world], :3].detach().cpu().numpy()
+                target = base + offsets[world]
+                viewer._aim(tuple(float(v) for v in target))
+                viewer.end_frame()
+                bar.update(1)
+    finally:
+        bar.close()
+
+
+def _render_worker(job: tuple) -> str:
+    """Worker process: replay assigned worlds from saved snapshots to one clip."""
+    import torch
+
+    from newrl.tasks.spot import make_task
+    from newrl.visualizations.configs import Mp4ViewerConfig, viewer_world_offsets
+
+    task_name, envs, episode_steps, seed, perturb, states_path, worlds, out_path = job
+    data = torch.load(states_path, map_location="cpu", weights_only=False)
+    task = make_task(task_name)
+    env = task.make_env(
+        num_envs=envs, episode_steps=episode_steps, seed=seed,
+        deterministic=False, perturb=perturb,
+    )
+    viewer = Mp4ViewerConfig(path=str(out_path)).build(env)
+    try:
+        viewer.set_model(env.model)
+        spacing = viewer_world_offsets(env.config.terrain, envs)
+        if envs > 1 and spacing != (0.0, 0.0, 0.0):
+            spacing = (6.0, 6.0, 0.0)
+        viewer.set_world_offsets(spacing)
+        _replay_snapshot_worlds(
+            viewer, env, data["body_q"], data["body_qd"],
+            data["joint_q"], data["joint_qd"], data["done_steps"], worlds,
+        )
+    finally:
+        viewer.close()
+    return str(out_path)
+
+
+def _concatenate_mp4(clips: list[str], output: Path) -> None:
+    import subprocess
+    import tempfile
+
+    import imageio_ffmpeg
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        listing = Path(tmp) / "clips.txt"
+        listing.write_text(
+            "".join(f"file '{Path(clip).resolve()}'\n" for clip in clips),
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", str(listing),
+                "-c", "copy", str(output),
+            ],
+            check=True,
+        )
+
+
+def _render_worlds_parallel(
+    *, task_name: str, envs: int, episode_steps: int, seed: int, perturb: bool,
+    body_q: torch.Tensor, body_qd: torch.Tensor, joint_q: torch.Tensor,
+    joint_qd: torch.Tensor, done_steps: list[int], worlds: list[int],
+    mp4: Path, workers: int,
+) -> None:
+    """Render world clips in separate processes and concatenate them in order."""
+    import multiprocessing as mp
+    import tempfile
+
+    import numpy as np
+
+    workers = min(workers, len(worlds))
+    chunks = [
+        chunk.tolist() for chunk in np.array_split(np.asarray(worlds), workers)
+        if len(chunk)
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        states_path = root / "states.pt"
+        torch.save({
+            "body_q": body_q, "body_qd": body_qd,
+            "joint_q": joint_q, "joint_qd": joint_qd,
+            "done_steps": done_steps,
+        }, states_path)
+        jobs = [
+            (
+                task_name, envs, episode_steps, seed, perturb, str(states_path),
+                chunk, str(root / f"clip_{index:03d}.mp4"),
+            )
+            for index, chunk in enumerate(chunks)
+        ]
+        context = mp.get_context("spawn")
+        with context.Pool(processes=len(jobs)) as pool:
+            clips = pool.map(_render_worker, jobs)
+        _concatenate_mp4(clips, Path(mp4))
+
+
+def _seed_eval_world(env: Any, seed: int, world: int) -> None:
+    """Seed a one-world environment to match batch ``seed``'s ``world``."""
+    from hashlib import blake2b
+
+    from newrl.utils.hashing import initial_keys
+
+    modulus = 2147483646
+    command_rng = ((seed % modulus) + world * 104729) % modulus + 1
+    env.mdp_state["command_rng"][0] = command_rng
+    env.mdp_state["reset_rng"][0] = (command_rng * 48271 + 7919) % modulus + 1
+    env.mdp_state["noise_key"][0] = initial_keys(0, world + 1, env.device)[world]
+    for name, pulse in env.perturbations.items():
+        key = blake2b(name.encode(), digest_size=8, key=seed.to_bytes(8, "little"))
+        base = int.from_bytes(key.digest(), "little") % modulus
+        pulse._initial_rng[0, 0] = ((base + world * 104729) % modulus) + 1
+        pulse._rng[0, 0] = pulse._initial_rng[0, 0]
+
+
 @torch.no_grad()
 def evaluate_rollout(
     policy: BCPolicy,
@@ -578,6 +774,10 @@ def evaluate_rollout(
     device: torch.device | str,
     perturb: bool = False,
     progress_every: int = 0,
+    mp4: str | Path | None = None,
+    mp4_worlds: int | None = None,
+    render_workers: int = 1,
+    world: int | None = None,
 ) -> dict[str, float]:
     """Closed-loop rollout of the BC policy through a frozen Spot controller.
 
@@ -586,7 +786,11 @@ def evaluate_rollout(
     first ``eval_stride`` commands. Input history is updated every control step
     so it is the last consecutive frames, as in training. Worlds that terminate
     or truncate are frozen out of the metrics while the batched simulator
-    continues the remaining worlds.
+    continues the remaining worlds. ``mp4`` renders the first world's rollout
+    to a video at the control rate; with ``mp4_worlds`` the single batched
+    rollout is rendered as ``mp4_worlds`` per-world follow-camera clips in
+    sequence, chosen evenly across the batch. ``world`` seeds a single-world
+    rollout to reproduce that world of the batch started with ``seed``.
     """
     from newrl.algos.rollout import learner_reset
     from newrl.control import load_controller
@@ -599,6 +803,16 @@ def evaluate_rollout(
         )
     if progress_every < 0:
         raise ValueError("progress_every must not be negative")
+    if world is not None and envs != 1:
+        raise ValueError("world requires envs=1")
+    if mp4_worlds is not None and mp4 is None:
+        raise ValueError("mp4_worlds requires mp4")
+    if mp4_worlds is not None and not 1 <= mp4_worlds <= envs:
+        raise ValueError(f"mp4_worlds must be in [1, {envs}] (envs), got {mp4_worlds}")
+    if render_workers < 1:
+        raise ValueError("render_workers must be positive")
+    if render_workers > 1 and mp4_worlds is None:
+        raise ValueError("render_workers > 1 requires mp4_worlds")
     was_training = policy.training
     policy.eval()
     env = task.make_env(
@@ -608,15 +822,35 @@ def evaluate_rollout(
         deterministic=False,
         perturb=perturb,
     )
+    if world is not None:
+        env.reset()
+        _seed_eval_world(env, seed, world)
     controller = load_controller(str(controller_path), env)
     reader = task.reader(env)
     output = env.reset()
     goal = task.initial_goal(env)
     carry = learner_reset(controller, output)
     device = torch.device(device)
+    viewer = None
+    parallel_render = mp4 is not None and mp4_worlds is not None and render_workers > 1
+    if mp4 is not None and not parallel_render:
+        from newrl.visualizations.configs import Mp4ViewerConfig, viewer_world_offsets
+
+        viewer = Mp4ViewerConfig(path=str(mp4)).build(env)
+        viewer.set_model(env.model)
+        spacing = viewer_world_offsets(env.config.terrain, envs)
+        if envs > 1:
+            if spacing != (0.0, 0.0, 0.0):
+                spacing = (6.0, 6.0, 0.0)
+            viewer.set_world_offsets(spacing)
+            if mp4_worlds is None:
+                _frame_all_worlds(viewer)
+        else:
+            viewer.set_world_offsets(spacing)
     n = envs
     active = torch.ones(n, dtype=torch.bool, device=device)
     episode_steps = torch.full((n,), steps, dtype=torch.long, device=device)
+    done_steps = [steps] * n
     metrics: dict[str, torch.Tensor] = {}
 
     def record_finished(mask: torch.Tensor, out: TensorDict) -> None:
@@ -640,49 +874,117 @@ def evaluate_rollout(
     }
     executed = 0
     next_progress = progress_every if progress_every > 0 else math.inf
-    while executed < steps and bool(active.any()):
-        x = build_inputs_from_history(history, inputs).to(device)
-        if x.shape[-1] != policy.input_dim:
-            raise ValueError(
-                f"Eval input width {x.shape[-1]} does not match policy input width {policy.input_dim}"
-            )
-        chunk = policy(x)  # (n, horizon, action_dim)
-        budget = min(eval_stride, steps - executed)
-        for k in range(budget):
-            if not bool(active.any()):
-                break
-            command = chunk[:, k].to(device)
-            command = torch.where(active[:, None], command, torch.zeros_like(command))
-            row = carry.clone()
-            _write_command(row, command, env)
-            action = controller.act(row, deterministic=True)
-            output = env.step_(action)["next"]
-            carry = output.select(*carry.keys())
-            blocks = reader(output, goal)
-            for name in max_history:
-                history[name] = [blocks[name].clone(), *history[name][:-1]]
-            executed += 1
-            done = torch.zeros(n, dtype=torch.bool, device=device)
-            for flag in ("terminated", "truncated", "done"):
-                if flag in output.keys():
-                    done |= output[flag].reshape(n).bool()
-            newly_done = active & done
-            if bool(newly_done.any()):
-                record_finished(newly_done, output)
-                episode_steps[newly_done] = executed
-                active &= ~done
-            if executed >= next_progress or executed == steps:
-                print(
-                    f"  eval {executed}/{steps} steps active={int(active.sum().item())}",
-                    flush=True,
-                )
-                next_progress += progress_every
-            if not bool(active.any()):
-                break
+    dt = float(env.control_dt)
+    from tqdm import tqdm
 
-    if bool(active.any()):
-        record_finished(active, output)
-        episode_steps[active] = executed
+    bar = tqdm(
+        total=steps,
+        desc=f"eval envs={envs}",
+        unit="step",
+        dynamic_ncols=True,
+        leave=False,
+        disable=progress_every > 0,
+    )
+
+    snapshots: list[tuple[torch.Tensor, ...]] | None = (
+        [] if mp4_worlds is not None else None
+    )
+
+    def snapshot() -> tuple[torch.Tensor, ...]:
+        import warp as wp
+
+        state = env.state
+        return tuple(
+            wp.to_torch(getattr(state, name)).detach().cpu().clone()
+            for name in ("body_q", "body_qd", "joint_q", "joint_qd")
+        )
+
+    def record(step: int) -> None:
+        if snapshots is not None:
+            snapshots.append(snapshot())
+        elif viewer is not None:
+            viewer.begin_frame(step * dt)
+            viewer.log_state(env.state)
+            viewer.end_frame()
+
+    record(0)
+    try:
+        while executed < steps and bool(active.any()):
+            x = build_inputs_from_history(history, inputs).to(device)
+            if x.shape[-1] != policy.input_dim:
+                raise ValueError(
+                    f"Eval input width {x.shape[-1]} does not match policy input width {policy.input_dim}"
+                )
+            chunk = policy(x)  # (n, horizon, action_dim)
+            budget = min(eval_stride, steps - executed)
+            for k in range(budget):
+                if not bool(active.any()):
+                    break
+                command = chunk[:, k].to(device)
+                command = torch.where(active[:, None], command, torch.zeros_like(command))
+                row = carry.clone()
+                _write_command(row, command, env)
+                action = controller.act(row, deterministic=True)
+                output = env.step_(action)["next"]
+                carry = output.select(*carry.keys())
+                blocks = reader(output, goal)
+                for name in max_history:
+                    history[name] = [blocks[name].clone(), *history[name][:-1]]
+                executed += 1
+                bar.update(1)
+                bar.set_postfix(active=int(active.sum().item()))
+                record(executed)
+                done = torch.zeros(n, dtype=torch.bool, device=device)
+                for flag in ("terminated", "truncated", "done"):
+                    if flag in output.keys():
+                        done |= output[flag].reshape(n).bool()
+                newly_done = active & done
+                if bool(newly_done.any()):
+                    record_finished(newly_done, output)
+                    episode_steps[newly_done] = executed
+                    for world_id in newly_done.nonzero().flatten().tolist():
+                        done_steps[world_id] = executed
+                    active &= ~done
+                if progress_every > 0 and (executed >= next_progress or executed == steps):
+                    print(
+                        f"  eval {executed}/{steps} steps active={int(active.sum().item())}",
+                        flush=True,
+                    )
+                    next_progress += progress_every
+                if not bool(active.any()):
+                    break
+
+        if bool(active.any()):
+            record_finished(active, output)
+            episode_steps[active] = executed
+        if snapshots is not None:
+            import numpy as np
+
+            body_q = torch.stack([snap[0] for snap in snapshots])
+            body_qd = torch.stack([snap[1] for snap in snapshots])
+            joint_q = torch.stack([snap[2] for snap in snapshots])
+            joint_qd = torch.stack([snap[3] for snap in snapshots])
+            if mp4_worlds == n:
+                worlds = list(range(n))
+            else:
+                worlds = np.linspace(0, n - 1, mp4_worlds).round().astype(int).tolist()
+            if parallel_render:
+                _render_worlds_parallel(
+                    task_name=task.name, envs=n, episode_steps=steps + 1,
+                    seed=seed, perturb=perturb,
+                    body_q=body_q, body_qd=body_qd, joint_q=joint_q, joint_qd=joint_qd,
+                    done_steps=done_steps, worlds=worlds, mp4=Path(str(mp4)),
+                    workers=render_workers,
+                )
+            else:
+                _replay_snapshot_worlds(
+                    viewer, env, body_q, body_qd, joint_q, joint_qd,
+                    done_steps, worlds,
+                )
+    finally:
+        bar.close()
+        if viewer is not None:
+            viewer.close()
     if metrics:
         for name, value in metrics.items():
             if value.dtype == torch.bool or name in ("success", "toppled", "fell"):
@@ -747,7 +1049,7 @@ def train_bc(
     eval_every: int = 0,
     eval_stride: int | None = None,
     eval_envs: int = 16,
-    eval_steps: int = 1000,
+    eval_steps: int = 2000,
     eval_seed: int = 0,
     eval_perturb: bool = False,
     eval_progress_every: int = 200,
@@ -991,10 +1293,14 @@ def evaluate_checkpoint(
     eval_stride: int | None = None,
     envs: int = 16,
     seed: int = 0,
-    steps: int = 1000,
+    steps: int = 2000,
     device: torch.device | str | None = None,
     perturb: bool = False,
     progress_every: int = 0,
+    mp4: str | Path | None = None,
+    mp4_worlds: int | None = None,
+    render_workers: int = 1,
+    world: int | None = None,
 ) -> dict[str, float]:
     """Load a BC checkpoint and run closed-loop evaluation through its TaskSpec."""
     from newrl.tasks.spot import make_task
@@ -1024,6 +1330,10 @@ def evaluate_checkpoint(
         device=device,
         perturb=perturb,
         progress_every=progress_every,
+        mp4=mp4,
+        mp4_worlds=mp4_worlds,
+        render_workers=render_workers,
+        world=world,
     )
 
 

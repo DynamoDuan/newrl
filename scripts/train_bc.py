@@ -39,7 +39,7 @@ def main() -> None:
     parser.add_argument(
         "--inputs", type=str, default=None,
         help="comma-separated block or block:HISTORY entries "
-             "(default: every task block with history 4)",
+             "(default: every task block with history 1)",
     )
     parser.add_argument(
         "--horizon", type=int, default=25,
@@ -91,7 +91,7 @@ def main() -> None:
         help="closed-loop evaluation interval in updates; 0 disables it",
     )
     parser.add_argument("--eval-envs", type=int, default=16)
-    parser.add_argument("--eval-steps", type=int, default=1000)
+    parser.add_argument("--eval-steps", type=int, default=2000)
     parser.add_argument("--eval-seed", type=int, default=0)
     parser.add_argument("--eval-perturb", action="store_true")
     parser.add_argument(

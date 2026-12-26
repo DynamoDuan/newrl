@@ -1,4 +1,4 @@
-"""Props from SUMO's Spot manipulation tasks, as primitive compounds.
+"""Props from SUMO's Spot manipulation tasks.
 
 Collision geometry and mass properties follow SUMO's MuJoCo models, so the
 tasks built on them pose the same physical problem. Each prop has one rigid
@@ -6,12 +6,17 @@ body; its origin sits where SUMO's does.
 """
 
 from dataclasses import dataclass
-from math import cos, pi, sin, tan
+from pathlib import Path
 
 import newton
+import numpy as np
 import warp as wp
+from newton._src.core.types import vec5
+from newton._src.solvers.mujoco.constants import SOLREF_MODE_RAW
 
 from .config import _Procedural
+
+TIRE_ASSET = Path(__file__).with_name("tire.npz")
 
 
 def _at(position: tuple[float, float, float], rotation: wp.quat | None = None) -> wp.transform:
@@ -60,36 +65,58 @@ class TrafficConeConfig(_Procedural):
 class TireConfig(_Procedural):
     """A 15.3 kg car tire, its axle along body Y, its origin at its center.
 
-    SUMO collides a 50-piece convex decomposition of the tire mesh; this is a
-    ring of ``segments`` boxes with the same outer radius and width, and an
-    open center a gripper can reach into. Friction 1.15 as in SUMO.
+    SUMO's 81 convex collision pieces are loaded from ``tire.npz`` and attached
+    one convex-hull shape per piece. The mass, center of mass and inertia are
+    SUMO's measured values. Friction is 1.15 sliding, 1.0 torsional and 1e-4
+    rolling, with priority 6 and raw MuJoCo contact response as in SUMO.
     """
 
     friction: float = 1.15
-    outer_radius: float = 0.33
-    inner_radius: float = 0.20
-    half_width: float = 0.17
-    segments: int = 16
+    torsional_friction: float = 1.0
+    rolling_friction: float = 1e-4
+    contact_priority: int = 6
+    solref: tuple[float, float] = (0.02, 1.0)
+    solimp: tuple[float, float, float, float, float] = (0.9, 0.95, 0.001, 0.5, 2.0)
+    color: tuple[float, float, float] = (0.42, 0.42, 0.42)
 
     def __post_init__(self) -> None:
-        if not 0 < self.inner_radius < self.outer_radius or self.half_width <= 0:
-            raise ValueError("TireConfig needs 0 < inner_radius < outer_radius and a positive width")
-        if self.segments < 6:
-            raise ValueError("TireConfig needs at least 6 segments")
+        if self.friction < 0 or self.torsional_friction < 0 or self.rolling_friction < 0:
+            raise ValueError("TireConfig friction coefficients must be nonnegative")
+        if len(self.solref) != 2 or len(self.solimp) != 5:
+            raise ValueError("TireConfig requires a 2-value solref and 5-value solimp")
+        if len(self.color) != 3 or any(not 0.0 <= channel <= 1.0 for channel in self.color):
+            raise ValueError("TireConfig color must be an RGB triple in [0, 1]")
 
     def build(self) -> newton.ModelBuilder:
         # SUMO's measured mass properties: a solid ring's inertia about the axle.
         b, body, root = self._root(inertial=(15.3, (0.0, 0.0, 0.0), (0.57, 0.96, 0.57)))
-        mean = (self.outer_radius + self.inner_radius) / 2
-        radial = (self.outer_radius - self.inner_radius) / 2
-        tangential = mean * tan(pi / self.segments)
-        for index in range(self.segments):
-            angle = 2 * pi * index / self.segments
-            # Each box's local X points out from the axle, in the body XZ plane.
-            spin = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -angle)
-            b.add_shape_box(
-                body, hx=radial, hy=self.half_width, hz=tangential,
-                xform=_at((mean * cos(angle), 0.0, mean * sin(angle)), spin),
+        newton.solvers.SolverMuJoCo.register_custom_attributes(b)
+        cfg = b.default_shape_cfg.copy()
+        cfg.mu = self.friction
+        cfg.mu_torsional = self.torsional_friction
+        cfg.mu_rolling = self.rolling_friction
+        cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING
+        priority = b.custom_attributes["mujoco:geom_priority"].values
+        solref = b.custom_attributes["mujoco:solref"].values
+        solref_modes = b.custom_attributes["mujoco:solref_mode"].values
+        solimp = b.custom_attributes["mujoco:geom_solimp"].values
+        with np.load(TIRE_ASSET) as data:
+            vertices = data["vertices"]
+            faces = data["faces"]
+            vertex_offsets = data["vertex_offsets"]
+            face_offsets = data["face_offsets"]
+        if len(vertex_offsets) < 2 or len(vertex_offsets) != len(face_offsets):
+            raise ValueError("tire.npz must have matching per-piece vertex and face offsets")
+        for index in range(len(vertex_offsets) - 1):
+            piece = newton.Mesh(
+                vertices[vertex_offsets[index]:vertex_offsets[index + 1]],
+                faces[face_offsets[index]:face_offsets[index + 1]],
+                compute_inertia=False,
             )
+            shape = b.add_shape_convex_hull(body, mesh=piece, cfg=cfg, color=self.color)
+            priority[shape] = self.contact_priority
+            solref[shape] = wp.vec2(*self.solref)
+            solref_modes[shape] = SOLREF_MODE_RAW
+            solimp[shape] = vec5(*self.solimp)
         b.add_articulation([root])
         return b

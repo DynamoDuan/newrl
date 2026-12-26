@@ -69,15 +69,20 @@ class UprightMDP(ExternalCommandMDP):
     """Stand a toppled object back up.
 
     The object spawns ``object_distance`` from a point ``object_center`` given
-    in the robot's spawn yaw frame, at any bearing, in a uniformly random
-    attitude that does not already count as upright, resting just clear of the
-    ground. This follows SUMO's cone and tire upright tasks: the cone starts
-    about 1.5 m ahead of the robot, the tire 1-2 m away in any direction.
+    in the robot's spawn yaw frame, at a bearing in ``object_bearing`` relative
+    to the robot's spawn heading, in a uniformly random attitude that does not
+    already count as upright, resting just clear of the ground. SUMO's cone
+    upright task places the cone about 1.5 m ahead of the robot; its tire task
+    places the tire 1-2 m away in any direction, while the NewRL presets place
+    both 1-2 m away within 35 degrees of the robot's forward heading.
     """
 
     object_entity: str = "object"
     object_center: tuple[float, float] = (0.0, 0.0)
     object_distance: tuple[float, float] = (1.0, 2.0)
+    object_bearing: tuple[float, float] = (-pi, pi)
+    """Bearing range of the object offset around ``object_center``, relative to
+    the robot's spawn heading. The default covers every direction."""
     upright_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
     upright: UprightMode = "vertical"
     tolerance: float = 0.1
@@ -88,12 +93,16 @@ class UprightMDP(ExternalCommandMDP):
     """
     ground_clearance: float = 0.02
     _object_shapes: dict[str, torch.Tensor] | None = field(default=None, init=False, repr=False)
+    _object_mesh_vertices: torch.Tensor | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         super().__post_init__()
         low, high = self.object_distance
         if not 0 <= low <= high < float("inf"):
             raise ValueError("object_distance must be a finite, ordered nonnegative range")
+        low, high = self.object_bearing
+        if not -2 * pi <= low <= high <= 2 * pi:
+            raise ValueError("object_bearing must be an ordered range within [-2 pi, 2 pi]")
         if self.upright not in ("vertical", "level"):
             raise ValueError("upright must be 'vertical' or 'level'")
         if abs(sum(v * v for v in self.upright_axis) - 1.0) > 1e-6:
@@ -109,20 +118,46 @@ class UprightMDP(ExternalCommandMDP):
         model = scene.model
         shapes = (wp.to_torch(model.shape_body) == body).nonzero().flatten()
         types = wp.to_torch(model.shape_type)[shapes]
-        supported = {int(newton.GeoType.BOX), int(newton.GeoType.CYLINDER),
-                     int(newton.GeoType.SPHERE), int(newton.GeoType.CAPSULE)}
+        supported = {
+            int(newton.GeoType.BOX), int(newton.GeoType.CYLINDER),
+            int(newton.GeoType.SPHERE), int(newton.GeoType.CAPSULE),
+            int(newton.GeoType.CONVEX_MESH), int(newton.GeoType.MESH),
+        }
         if not len(shapes) or not set(types.tolist()) <= supported:
             raise ValueError(
-                f"{self.object_entity!r} needs box, cylinder, sphere or capsule collision "
-                "shapes for its reset clearance"
+                f"{self.object_entity!r} needs box, cylinder, sphere, capsule or mesh "
+                "collision shapes for its reset clearance"
             )
         transform = wp.to_torch(model.shape_transform)[shapes]
+        primitive = (types != int(newton.GeoType.CONVEX_MESH)) & (
+            types != int(newton.GeoType.MESH)
+        )
         bound._object_shapes = {
             "type": types.long(),
+            "primitive": primitive,
             "scale": wp.to_torch(model.shape_scale)[shapes],
             "position": transform[:, :3],
             "rotation": transform[:, 3:7],
         }
+        mesh_vertices = []
+        all_transform = wp.to_torch(model.shape_transform)
+        all_scale = wp.to_torch(model.shape_scale)
+        for shape in shapes[~primitive].tolist():
+            source = model.shape_source[shape] if model.shape_source else None
+            vertices = getattr(source, "vertices", None)
+            if vertices is None:
+                raise ValueError(
+                    f"Object mesh shape {shape} has no local vertices for reset clearance"
+                )
+            pose, scale = all_transform[shape], all_scale[shape]
+            local = torch.as_tensor(vertices, dtype=pose.dtype, device=pose.device) * scale
+            body_vertices = quat_rotate(
+                pose[3:7].expand(len(local), 4), local,
+            ) + pose[:3]
+            mesh_vertices.append(body_vertices)
+        bound._object_mesh_vertices = (
+            torch.cat(mesh_vertices, 0) if mesh_vertices else None
+        )
         return bound
 
     def _clearance(self, quat: torch.Tensor) -> torch.Tensor:
@@ -149,7 +184,27 @@ class UprightMDP(ExternalCommandMDP):
             torch.where(kind == int(newton.GeoType.CYLINDER), cylinder,
                         torch.where(kind == int(newton.GeoType.SPHERE), sphere, capsule)),
         )
-        return (support - center).amax(-1) + self.ground_clearance
+        primitive = shapes["primitive"]
+        if bool(primitive.any()):
+            lower = torch.where(
+                primitive[None, :], support - center,
+                torch.full_like(center, -float("inf")),
+            ).amax(-1)
+        else:
+            lower = torch.full(
+                (len(quat),), -float("inf"), dtype=quat.dtype, device=quat.device,
+            )
+        if self._object_mesh_vertices is not None:
+            up_body = quat_rotate_inverse(
+                quat, self._reset_vector(quat, (0.0, 0.0, 1.0)).expand(len(quat), 3),
+            )
+            vertices = self._object_mesh_vertices
+            lowest = torch.full_like(lower, float("inf"))
+            for start in range(0, len(vertices), 2048):
+                z = up_body @ vertices[start:start + 2048].T
+                lowest = torch.minimum(lowest, z.amin(-1))
+            lower = torch.maximum(lower, -lowest)
+        return lower + self.ground_clearance
 
     def _toppled_attitude(self, u: torch.Tensor) -> torch.Tensor:
         """Uniform attitudes ``[n, 4]`` restricted to those not counted upright.
@@ -201,7 +256,8 @@ class UprightMDP(ExternalCommandMDP):
         center = yaw_rotate(yaw, self._reset_vector(spawn, (*self.object_center, 0.0)).expand(count, 3))
         low, high = self.object_distance
         distance = low + (high - low) * samples[:, 0]
-        bearing = 2 * pi * samples[:, 1]
+        low, high = self.object_bearing
+        bearing = yaw + low + (high - low) * samples[:, 1]
         xy = spawn[:, :2] + center[:, :2] + torch.stack(
             (distance * bearing.cos(), distance * bearing.sin()), -1
         )

@@ -1,7 +1,7 @@
 """Downstream navigation presets for a frozen locomotion controller."""
 
 from dataclasses import replace
-from math import pi
+from math import pi, radians
 
 from newrl.assets.objects import BoxConfig, ChairConfig
 from newrl.assets.robots import (
@@ -203,9 +203,9 @@ def SpotArmChairDrag(
 ) -> EnvironmentConfig:
     """Grip a chair with Spot's arm and move it to a ground goal.
 
-    The chair stands 1.8 m ahead of the robot at any heading, and the goal is
-    2-3.5 m from it in any direction, so reaching it means pulling, pushing or
-    carrying the chair sideways. The seat edges and the backrest rail are flat
+    The chair stands 1.8 m from the robot within 35 degrees of its forward
+    heading, at any heading, and the goal is 2-3.5 m from it in any direction,
+    so reaching it means pulling, pushing or carrying the chair sideways. The seat edges and the backrest rail are flat
     plates a parallel gripper can pinch, and the legs are posts it can pinch
     across a diagonal. Each world draws one of :data:`CHAIR_MASSES`, so a
     policy meets a range of inertias. The leg policy is frozen; an outer
@@ -217,6 +217,7 @@ def SpotArmChairDrag(
         "SpotArmChairDrag", history, assetx_spot_arm_manipulation, BoxPushMDP,
         object_entity="chair",
         spawn_offset=(1.8, 0.0, 0.0),
+        spawn_bearing=(-radians(35), radians(35)),
         spawn_yaw=(-pi, pi),
         goal_range=(2.0, 3.5),
         goal_bearing=(-pi, pi),

@@ -1,7 +1,7 @@
 """Push a passive box to a ground goal, steered by velocity commands."""
 
 from dataclasses import dataclass, replace
-from math import isfinite, pi
+from math import atan2, isfinite, pi
 from typing import TYPE_CHECKING, ClassVar, Self, override
 
 import torch
@@ -31,17 +31,20 @@ class BoxPushMDP(ExternalCommandMDP):
     The box is an object in ``EnvironmentConfig.objects``, so it has no action
     channels: the only way to move it is to walk into it, and the only control
     the task exposes is the velocity command a frozen locomotion controller
-    follows. The box spawns a fixed offset ahead of the robot, and the goal is
-    sampled on the far side of the box within ``goal_bearing`` of the robot's
-    spawn heading, so every episode starts with the robot already roughly
-    behind the box. A goal sampled behind the robot would need it to walk
-    around the box first, which no per-step cost over a one-second horizon can
-    see.
+    follows. The box spawns at ``spawn_offset``, optionally rotated around the
+    robot's heading within ``spawn_bearing``, and the goal is sampled on the
+    far side of the box within ``goal_bearing`` of the robot's spawn heading,
+    so every episode starts with the robot already roughly behind the box. A
+    goal sampled behind the robot would need it to walk around the box first,
+    which no per-step cost over a one-second horizon can see.
     """
 
     object_entity: str = "box"
     spawn_offset: tuple[float, float, float] = (1.0, 0.0, 0.254)
     """Object spawn in the robot's spawn yaw frame; Z is its origin's height above the ground."""
+    spawn_bearing: tuple[float, float] = (0.0, 0.0)
+    """Bearing offset around the direction of ``spawn_offset`` in the robot's
+    spawn yaw frame, in radians. ``(0, 0)`` keeps the fixed offset."""
     spawn_yaw: tuple[float, float] = (0.0, 0.0)
     """Object heading relative to the robot's spawn heading, in radians."""
     goal_range: tuple[float, float] = (1.5, 3.0)
@@ -63,6 +66,9 @@ class BoxPushMDP(ExternalCommandMDP):
         low, high = self.spawn_yaw
         if not -2 * pi <= low <= high <= 2 * pi:
             raise ValueError("spawn_yaw must be an ordered range within [-2 pi, 2 pi]")
+        low, high = self.spawn_bearing
+        if not -2 * pi <= low <= high <= 2 * pi:
+            raise ValueError("spawn_bearing must be an ordered range within [-2 pi, 2 pi]")
         if not 0 <= self.spawn_offset[2] < float("inf"):
             raise ValueError("The object spawn height must be finite and nonnegative")
 
@@ -86,13 +92,18 @@ class BoxPushMDP(ExternalCommandMDP):
         state, poses = super().prepare_reset(mdp_state, ids)
         spawn = poses[self.entity]["root_pose"]
         yaw = quat_yaw(spawn[:, 3:7])
-        offset = self._reset_vector(spawn, self.spawn_offset).expand(len(yaw), 3)
+        samples, rng = self._uniform(state["reset_rng"][ids], 4, spawn.dtype)
+        state["reset_rng"][ids] = rng
+        radius = (self.spawn_offset[0] ** 2 + self.spawn_offset[1] ** 2) ** 0.5
+        base = atan2(self.spawn_offset[1], self.spawn_offset[0]) if radius else 0.0
+        low, high = self.spawn_bearing
+        angle = base + low + (high - low) * samples[:, 3]
+        z = self._reset_vector(spawn, (self.spawn_offset[2],))[0].expand(len(yaw))
+        offset = torch.stack((radius * angle.cos(), radius * angle.sin(), z), -1)
         box = spawn[:, :3] + yaw_rotate(yaw, offset)
         # The spawn anchor sets the ground height; the offset's Z is the box's
         # own center height above it, not above the robot's base.
         box[:, 2] = state["spawn_height"][ids, 0] + self.spawn_offset[2]
-        samples, rng = self._uniform(state["reset_rng"][ids], 3, spawn.dtype)
-        state["reset_rng"][ids] = rng
         low, high = self.spawn_yaw
         heading = quat_from_yaw(yaw + low + (high - low) * samples[:, 2])
         poses[self.object_entity] = TensorDict(
