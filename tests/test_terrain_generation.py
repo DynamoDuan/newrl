@@ -47,8 +47,8 @@ class GeneratedTerrainTests(unittest.TestCase):
                     self.assertLess(anchors[5][2], 0.0)
 
     def test_viewer_keeps_shared_terrain_aligned(self):
-        self.assertEqual(viewer_world_offsets(PlaneTerrainConfig(), 4), (2.0, 2.0, 0.0))
-        self.assertEqual(viewer_world_offsets("plane", 4), (2.0, 2.0, 0.0))
+        self.assertEqual(viewer_world_offsets(PlaneTerrainConfig(), 4), (4.0, 4.0, 0.0))
+        self.assertEqual(viewer_world_offsets("plane", 4), (4.0, 4.0, 0.0))
         self.assertEqual(viewer_world_offsets(PlaneTerrainConfig(), 1), (0.0, 0.0, 0.0))
         for name in ("flat_tiles", "rough_easy", "rough_hard"):
             self.assertEqual(viewer_world_offsets(cs.get("terrain", name), 4), (0.0, 0.0, 0.0))

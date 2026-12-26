@@ -105,3 +105,16 @@ used for your experiments.
   note = {Research software}
 }
 ```
+
+
+
+
+
+## Scripts
+```sh
+PYTHONPATH=newrl-mpc/src newrl-mpc/.venv/bin/python newrl-mpc/scripts/chair_fsm.py --num-envs 300 --steps 1200 --seed 0 --viewer none --save-trajectories --total-success 2000 --out newrl-mpc/recordings/chair_fsm
+```
+
+
+### Reminder
+about bc: it remains undecided what history means (in control steps or in decision steps); currently in control stepsenj

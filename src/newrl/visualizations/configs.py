@@ -35,7 +35,7 @@ def viewer_world_offsets(terrain: Terrain | None, num_envs: int) -> tuple[float,
     same height everywhere, so multiple worlds can be separated visually.
     """
     if num_envs > 1 and (terrain == "plane" or isinstance(terrain, PlaneTerrainConfig)):
-        return (2.0, 2.0, 0.0)
+        return (4.0, 4.0, 0.0)
     return (0.0, 0.0, 0.0)
 
 
